@@ -48,11 +48,9 @@ async def observed_session(
 async def close_stream(response: Response) -> None:
     """End a ``stream=True`` response, also when the caller stopped reading early.
 
-    curl_cffi's ``aclose`` only waits for the transfer to finish; with ``quit_now`` set the next
-    chunk aborts it, so the server stops generating and the handle goes back to the session pool.
+    Since curl-cffi 0.17.1, aclose aborts an unfinished transfer and waits for
+    cleanup. The caller can continue using its session.
     """
-    if response.quit_now is not None:
-        response.quit_now.set()
     await response.aclose()
 
 
