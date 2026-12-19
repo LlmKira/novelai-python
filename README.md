@@ -77,7 +77,8 @@ Some changes do not raise an error, so check these when you upgrade:
   novelai.net does. Pass `auto_text=False` to send the prompt untouched.
 - **Image and user endpoints moved to `image.novelai.net`**; `api.novelai.net` rejects third-party clients
   there.
-- **Browser identity**: requests carry the headers of Chrome 157 on Windows, as the web client sends them.
+- **Browser identity**: the default `User-Agent` and `Sec-CH-UA` follow Chrome 159 on Windows.
+  The transport profile comes from the installed version of `curl-cffi` and has its own version number.
   Accept-Language is English (`en-US,en;q=0.9`) unless the credential says otherwise:
   `ApiCredential(..., accept_language="en-sg")` or `"zh-hk"` (see `ACCEPT_LANGUAGES`) or a full header value.
 - **The image budget is off by default.** Pass `limiter=True` to `request()` / `request_stream()` for the
