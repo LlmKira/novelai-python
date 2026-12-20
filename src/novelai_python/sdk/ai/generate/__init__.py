@@ -63,7 +63,8 @@ class LLM(ApiBaseModel):
     default_bias: bool | None = True
     """Default Bias"""
 
-    logprobs_count: int | None = None
+    n_samples: int | None = Field(default=None, ge=1)
+    logprobs_count: int | None = Field(default=None, ge=0, le=30)
     """Logprobs Count"""
 
     bias_dinkus_asterism: bool | None = False
@@ -107,7 +108,7 @@ class LLM(ApiBaseModel):
         tokenizer = get_tokenizer(get_tokenizer_model(self.model))
         model_group = get_llm_group(self.model)
         total_tokens = tokenizer.total_tokens()
-        if isinstance(self.input, str):
+        if isinstance(self.input, str) and not self.advanced_setting.use_string:
             prompt = tokenizer.encode(self.input)
             self.input = tokens_to_b64(prompt, dtype=get_token_dtype(self.model))
         if not self.parameters:
@@ -294,7 +295,8 @@ class LLM(ApiBaseModel):
             self.parameters.logit_bias_groups = None
         self.advanced_setting.prefix = self.prefix
         self.advanced_setting.order = order_queue
-        self.advanced_setting.num_logprobs = self.logprobs_count
+        if self.logprobs_count is not None:
+            self.advanced_setting.num_logprobs = self.logprobs_count
         if not self.advanced_setting.max_length:
             self.advanced_setting.max_length = 40
         if self.parameters.repetition_penalty_range == 0:
@@ -365,7 +367,7 @@ class LLM(ApiBaseModel):
         parameters.update(self.parameters.model_dump(mode="json", exclude_none=True).items())
         # Override
         request_data = {
-            **self.model_dump(mode="json", include={"input", "model"}),
+            **self.model_dump(mode="json", include={"input", "model", "n_samples"}, exclude_none=True),
             "parameters": parameters,
         }
         async with observed_session(session, self.base_url, self.model) as (sess, observed):
@@ -396,7 +398,12 @@ class LLM(ApiBaseModel):
                             code=response.status_code,
                             response=response.content,
                         )
-                    return LLMResp(output=output, text=LLMResp.decode_token(model=self.model, token_str=output))
+                    text = (
+                        output
+                        if parameters.get("use_string")
+                        else LLMResp.decode_token(model=self.model, token_str=output)
+                    )
+                    return LLMResp(output=output, text=text, logprobs=response_data.get("logprobs"))
                 elif status_code == 400:
                     raise APIError(
                         f"A validation error occured. {message}",

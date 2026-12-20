@@ -5,7 +5,7 @@
 import pathlib
 import time
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 from ..schema import RespBase
 
@@ -37,7 +37,15 @@ class ImageStreamEvent(BaseModel):
         return self.event_type == "error"
 
 
+class ImageInfo(BaseModel):
+    """Metadata for a sample, aligned with the decoded files in a JSON response."""
+
+    index: int = Field(ge=0, strict=True)
+    seed: int = Field(ge=0, strict=True)
+
+
 class ImageGenerateResp(RespBase):
+    samples: list[ImageInfo] | None = None
     meta: RequestParams
     files: list[tuple[str, bytes]] | None = None
 
@@ -79,3 +87,9 @@ class SuggestTagsResp(RespBase):
         confidence: float
 
     tags: list[Tag] | None = None
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def accept_single_tag(cls, value):
+        # The OpenAPI schema has a single Tag, deployed versions also return a list.
+        return [value] if isinstance(value, dict) else value

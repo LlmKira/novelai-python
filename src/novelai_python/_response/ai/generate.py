@@ -11,6 +11,7 @@ class LLMResp(BaseModel):
     """
 
     output: str
+    logprobs: list[dict | None] | None = None
     text: str
     model_config = ConfigDict(extra="ignore", arbitrary_types_allowed=False)
 

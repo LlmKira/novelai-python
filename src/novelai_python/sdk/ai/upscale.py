@@ -76,7 +76,7 @@ class Upscale(ApiBaseModel):
         :raises APIError: any other error status.
         :raises DataSerializationError: the response holds no image.
         """
-        from .generate_image import build_multipart_request
+        from .generate_image import build_multipart_request, decode_image_json
 
         request_data = {"image": "image", "model": self.model, "declared_blur_sigma": self.declared_blur_sigma}
         body, content_type = build_multipart_request(
@@ -97,6 +97,20 @@ class Upscale(ApiBaseModel):
         if response.status_code >= 400:
             self._raise_for_status(response.status_code, response.content, request_data)
         content = response.content
+        if (response.headers.get("Content-Type") or "").split(";")[0].strip().lower() == "application/json":
+            try:
+                images, samples = decode_image_json(content)
+                if len(images) != 1:
+                    raise ValueError("Expected one upscale result")
+            except ValueError as exc:
+                raise DataSerializationError(
+                    message="Invalid upscale JSON", request=request_data, response={}, code=response.status_code
+                ) from exc
+            return UpscaleResp(
+                meta=UpscaleResp.RequestParams(endpoint=self.base_url, raw_request=request_data),
+                files=images[0],
+                sample=samples[0],
+            )
         try:
             with ZipFile(BytesIO(content)) as zf:
                 files = [(name, zf.read(name)) for name in zf.namelist()]

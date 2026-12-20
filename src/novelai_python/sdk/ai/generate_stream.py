@@ -78,7 +78,7 @@ class LLMStream(LLM):
         parameters.update(self.parameters.model_dump(mode="json", exclude_none=True).items())
         # Override
         request_data = {
-            **self.model_dump(mode="json", include={"input", "model"}),
+            **self.model_dump(mode="json", include={"input", "model", "n_samples"}, exclude_none=True),
             "parameters": parameters,
         }
         async with observed_session(session, self.base_url, self.model) as (sess, observed):

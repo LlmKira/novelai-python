@@ -25,6 +25,9 @@ logger = logging.getLogger(__name__)
 _TEXT_ENDPOINT = "https://text.novelai.net"
 
 
+PromptInput = str | list[str] | list[int] | list[list[int]]
+
+
 class OAIChatMessage(BaseModel):
     role: str = Field(..., description='"system", "user" or "assistant"')
     content: str
@@ -44,6 +47,17 @@ class _OAIGenerateBase(ApiBaseModel):
     stop: str | list[str] | None = None
     seed: int | None = None
     n: int | None = None
+    best_of: int | None = None
+    echo: bool | None = None
+    logprobs: int | None = None
+    suffix: str | None = None
+    user: str | None = None
+    logit_bias: dict[str, float] | None = None
+    unified_linear: float | None = None
+    unified_quadratic: float | None = None
+    unified_cubic: float | None = None
+    unified_increase_linear_with_entropy: float | None = None
+    generation_prefix: str | None = None
     # "stream" is set by the method: request() sends false, stream() sends true
     model_config = ConfigDict(extra="allow")
     _endpoint: str = PrivateAttr(_TEXT_ENDPOINT)
@@ -105,7 +119,7 @@ class OAIChatCompletion(_OAIGenerateBase):
 class OAICompletion(_OAIGenerateBase):
     """POST /oa/v1/completions"""
 
-    prompt: str | list[str]
+    prompt: PromptInput
 
     @property
     def base_url(self) -> str:
@@ -123,7 +137,7 @@ class OAITokenCount(ApiBaseModel):
     _legacy_400_as_auth: ClassVar[bool] = False
 
     model: str
-    prompt: str | list[str]
+    prompt: PromptInput
     model_config = ConfigDict(extra="allow")
     _endpoint: str = PrivateAttr(_TEXT_ENDPOINT)
 
