@@ -560,9 +560,10 @@ class GenerateImageInfer(ApiBaseModel):
         if get_model_group(self.model) == ModelGroups.STABLE_DIFFUSION:
             self.parameters.uncond_scale = None
 
-        # Remove noise_schedule and cfg_rescale if not supported
-        if not get_supported_params(self.model).noiseSchedule:
+        caps = get_supported_params(self.model)
+        if not caps.cfgRescale:
             self.parameters.cfg_rescale = None
+        if not caps.noiseSchedule:
             self.parameters.noise_schedule = None
 
         if (self.model in INPAINTING_MODEL_LIST) and (self.parameters.sampler in [Sampler.DDIM, Sampler.DDIM_V3]):
@@ -629,7 +630,9 @@ class GenerateImageInfer(ApiBaseModel):
             self.endpoint = "http://custom-exposed-full-inpaint-anime-v4-staging.ai.svc.cluster.local/"
 
         # == Noise Schedule ==
-        if self.parameters.noise_schedule is None:
+        if is_v5_model(self.model):
+            self.parameters.noise_schedule = NoiseSchedule.KARRAS
+        elif self.parameters.noise_schedule is None:
             self.parameters.noise_schedule = get_default_noise_schedule(self.parameters.sampler)
         supported_noise_schedule = get_supported_noise_schedule(sample_type=self.parameters.sampler, model=self.model)
         if supported_noise_schedule:
@@ -1164,6 +1167,14 @@ class GenerateImageInfer(ApiBaseModel):
         request_data = self.model_dump(mode="json", exclude_none=True)
         # auto_text travels in a serialized request (the server reads it) but is not an API field
         request_data.pop("auto_text", None)
+        # Params are mutable. Enforce the web constraints even after a caller edits a built request.
+        if is_v5_model(self.model):
+            params = request_data["parameters"]
+            params["noise_schedule"] = NoiseSchedule.KARRAS.value
+            params["skip_cfg_above_sigma"] = None
+            if self.model in V5_MEDIUM_MODEL_LIST:
+                params.pop("cfg_rescale", None)
+                params.update(steps=14, sampler=Sampler.K_EULER_ANCESTRAL.value, ucPresetId="heavy")
         if self.parameters.params_version < 4:
             if stream:
                 request_data["parameters"]["stream"] = "msgpack"

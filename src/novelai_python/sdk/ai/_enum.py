@@ -312,6 +312,7 @@ class SupportCondition:
     )
     hasFurryMode: bool
     img2imgInpainting: bool
+    cfgRescale: bool = False
 
 
 @dataclass(frozen=True)
@@ -462,6 +463,7 @@ def get_supported_params(model: ModelTypeAlias):
             scaleMax=10,
             negativePromptGuidance=True,
             noiseSchedule=True,
+            cfgRescale=True,
             inpainting=True,
             cfgDelay=True,
             characterPrompts=False,
@@ -493,6 +495,7 @@ def get_supported_params(model: ModelTypeAlias):
             scaleMax=10,
             negativePromptGuidance=True,
             noiseSchedule=True,
+            cfgRescale=True,
             inpainting=True,
             cfgDelay=True,
             characterPrompts=True,
@@ -519,6 +522,7 @@ def get_supported_params(model: ModelTypeAlias):
             scaleMax=10,
             negativePromptGuidance=True,
             noiseSchedule=True,
+            cfgRescale=True,
             inpainting=True,
             cfgDelay=True,
             characterPrompts=True,
@@ -551,6 +555,7 @@ def get_supported_params(model: ModelTypeAlias):
             scaleMax=10,
             negativePromptGuidance=True,
             noiseSchedule=True,
+            cfgRescale=True,
             inpainting=True,
             cfgDelay=True,
             characterPrompts=True,
@@ -568,17 +573,17 @@ def get_supported_params(model: ModelTypeAlias):
             cfgDelaySigma=58,
             enhancePromptAdd=True,
             hasFurryMode=True,
-            img2imgInpainting=False,
+            img2imgInpainting=True,
         )
     if model in V5_MODEL_LIST:
-        # From the web client: cfgRescale on, maxCharacters 32, streamed responses,
-        # transparency, img2img inpainting. Medium additionally pins steps/sampler/preset.
+        # The editor fixes Karras across V5. Only Medium has no CFG rescale.
         return SupportCondition(
             controlnet=False,
             vibetransfer=False,
             scaleMax=10,
             negativePromptGuidance=True,
-            noiseSchedule=True,
+            noiseSchedule=False,
+            cfgRescale=model not in V5_MEDIUM_MODEL_LIST,
             inpainting=True,
             cfgDelay=False,
             characterPrompts=True,
@@ -738,9 +743,10 @@ def filter_by_model_noise_schedule(model: ModelTypeAlias, noise_schedule: list[N
     :param noise_schedule:
     :return:
     """
-    # 只有 Novelai4 系列不支持Native
+    # V5 sends Karras even though the editor has no schedule picker.
+    if is_v5_model(model):
+        return [NoiseSchedule.KARRAS] if NoiseSchedule.KARRAS in noise_schedule else []
     if as_model(model) in [
-        *V5_MODEL_LIST,
         Model.NAI_DIFFUSION_4_5_CURATED,
         Model.NAI_DIFFUSION_4_5_CURATED_INPAINTING,
         Model.NAI_DIFFUSION_4_5_FULL,
