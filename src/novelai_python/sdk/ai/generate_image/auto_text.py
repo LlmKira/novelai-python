@@ -12,9 +12,10 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-__all__ = ["apply_auto_text", "strip_auto_text"]
+__all__ = ["USER_TEXT_RE", "apply_auto_text", "strip_auto_text"]
 
-_USER_TEXT_RE = re.compile(r"(?:^|\s|[,.:\[\]{}、。])text:(?!:)", re.I)
+USER_TEXT_RE = re.compile(r"(?:^|\s|[,.:\[\]{}、。])text:(?!:)", re.I)
+_USER_TEXT_RE = USER_TEXT_RE
 _AUTO_TEXT_RE = re.compile(r"(?:^|\s|[,.:\[\]{}、。])teXt:(?!:)")
 _QUOTE_PAIRS = {'"': '"', "“": "”", "「": "」", "'": "'", "‘": "’"}
 _CJK_RE = re.compile(r"[　-〿぀-ゟ゠-ヿ＀-ﾟ一-龯㐀-䶿]")

@@ -115,6 +115,17 @@ def test_augment_request_uses_tool_price():
     assert request.calculate_cost(is_opus=True) == 0
 
 
+def test_upscale_request_calculate_cost():
+    from novelai_python import Upscale
+
+    small = Upscale(image="aGk=", width=832, height=1216)
+    assert small.calculate_cost() == 1
+    assert small.calculate_cost(is_opus=True) == 1
+    oversized = Upscale(image="aGk=", width=2048, height=2048)
+    assert oversized.calculate_cost() == -2
+    assert oversized.calculate_cost(is_opus=True) == -2
+
+
 def test_variety_boost_uses_the_model_sigma_in_img2img():
     import base64
     import io

@@ -72,7 +72,7 @@ class KeyOrderEntry(BaseModel):
 
 class LogitBiasGroup(BaseModel):
     sequence: list[int]
-    bias: float | None = Field(default=None, gt=-1, lt=1)
+    bias: float | None = Field(default=None, allow_inf_nan=False)
     ensure_sequence_finish: bool
     generate_once: bool
 
@@ -82,16 +82,21 @@ class AdvanceLLMSetting(BaseModel):
     LLM Generation Request Parameters
     """
 
-    min_length: int | None = 1
-    max_length: int | None = None
+    min_length: int | None = Field(default=1, ge=1, le=2048)
+    max_length: int | None = Field(default=None, ge=1, le=2048)
     repetition_penalty: float | int | None = Field(default=None, allow_inf_nan=False)
     generate_until_sentence: bool | None = True
     use_cache: bool | None = False
     use_string: bool | None = False
     return_full_text: bool | None = False
     prefix: str | None = ""
-    logit_bias_exp: list[LogitBiasGroup] | None = None
-    num_logprobs: int | None = None
+    logit_bias_exp: list[LogitBiasGroup] | None = Field(default=None, max_length=1024)
+    num_logprobs: int | None = Field(default=None, ge=0, le=30)
+    stop_sequences: list[list[int] | None] | None = Field(default=None, max_length=1024)
+    valid_first_tokens: list[int] | None = None
+    line_start_ids: list[list[int] | None] | None = None
+    force_emotion: bool | None = None
+    cropped_token: int | None = None
     order: list[int] = Field(default_factory=list)
     bracket_ban: bool | None = True
     model_config = ConfigDict(extra="allow")
@@ -103,36 +108,36 @@ class LLMGenerationParams(BaseModel):
     """
 
     textGenerationSettingsVersion: int | None = None
-    temperature: float | int | None = Field(default=None, allow_inf_nan=False)
-    max_length: int | None = Field(default=None, ge=1, le=100)  # Max 150(vip3),100(vip2)
-    min_length: int | None = Field(default=None, ge=1, le=100)  # Max 150(vip3),100(vip2)
+    temperature: float | int | None = Field(default=None, ge=0.1, le=100, allow_inf_nan=False)
+    max_length: int | None = Field(default=None, ge=1, le=2048)
+    min_length: int | None = Field(default=None, ge=1, le=2048)
     top_k: int | None = Field(default=None, ge=0)
     top_p: float | int | None = Field(default=None, gt=0, le=1, allow_inf_nan=False)
     top_a: float | int | None = Field(default=None, ge=0, allow_inf_nan=False)
     typical_p: float | int | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
-    tail_free_sampling: float | int | None = Field(default=None, ge=0, allow_inf_nan=False)
+    tail_free_sampling: float | int | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
     repetition_penalty: float | int | None = Field(default=None, gt=0, allow_inf_nan=False)
-    repetition_penalty_range: int | None = Field(default=None, ge=0)
-    repetition_penalty_slope: float | int | None = Field(default=None, ge=0, allow_inf_nan=False)
+    repetition_penalty_range: int | None = Field(default=None, ge=0, le=8192)
+    repetition_penalty_slope: float | int | None = Field(default=None, ge=0, le=10, allow_inf_nan=False)
 
     eos_token_id: int | None = None
-    bad_words_ids: list[list[int]] | None = None
+    bad_words_ids: list[list[int]] | None = Field(default=None, max_length=2048)
     logit_bias_groups: list[LogitBiasGroup] | None = Field(default_factory=list)
 
-    repetition_penalty_frequency: float | int | None = Field(default=None, allow_inf_nan=False)
-    repetition_penalty_presence: float | int | None = Field(default=None, allow_inf_nan=False)
+    repetition_penalty_frequency: float | int | None = Field(default=None, ge=-16, le=16, allow_inf_nan=False)
+    repetition_penalty_presence: float | int | None = Field(default=None, ge=-16, le=16, allow_inf_nan=False)
     repetition_penalty_whitelist: list[int] | None = None
     repetition_penalty_default_whitelist: bool | None = None
-    cfg_scale: float | int | None = Field(default=None, allow_inf_nan=False)
+    cfg_scale: float | int | None = Field(default=None, ge=0, allow_inf_nan=False)
     cfg_uc: str | None = None
     phrase_rep_pen: PenStyle = PenStyle.Off
-    top_g: float | int | None = Field(default=None, allow_inf_nan=False)
-    mirostat_tau: float | int | None = Field(default=None, allow_inf_nan=False)
-    mirostat_lr: float | int | None = Field(default=None, allow_inf_nan=False)
+    top_g: float | int | None = Field(default=None, ge=0, le=65536, allow_inf_nan=False)
+    mirostat_tau: float | int | None = Field(default=None, ge=0, allow_inf_nan=False)
+    mirostat_lr: float | int | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
     math1_temp: float | int | None = Field(default=None, allow_inf_nan=False)
     math1_quad: float | int | None = Field(default=None, allow_inf_nan=False)
     math1_quad_entropy_scale: float | int | None = Field(default=None, allow_inf_nan=False)
-    min_p: float | int | None = Field(default=None, allow_inf_nan=False)
+    min_p: float | int | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
 
     order: list[int] | list[KeyOrderEntry] = Field(
         default=[

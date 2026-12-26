@@ -14,6 +14,7 @@ from pydantic import ConfigDict, PrivateAttr, model_validator
 
 from novelai_python._retry import retry_on_server_error
 from novelai_python.metrics import observe_retry
+from novelai_python.sdk.ai._cost import CostCalculator
 
 from ..._exceptions import DataSerializationError, SessionHttpError
 from ..._response.ai.upscale import UpscaleResp
@@ -65,6 +66,17 @@ class Upscale(ApiBaseModel):
     def base_url(self) -> str:
         return f"{self.endpoint.strip('/')}/ai/upscale"
 
+    def calculate_cost(self, is_opus: bool = False) -> int:
+        """
+        Anlas the web client shows for upscaling this image (see ``CostCalculator.calculate_tool``).
+        Returns ``-2`` when the image exceeds the 1 MP upscale limit.
+        :param is_opus: Whether the account has an active Opus subscription.
+        :return: The Anlas cost of the request.
+        """
+        if self.width is None or self.height is None:
+            raise ValueError("width and height are required to calculate upscale cost")
+        return CostCalculator.calculate_tool("upscale", self.width, self.height, account_tier=3 if is_opus else 1)
+
     @retry_on_server_error(on_retry=observe_retry)
     async def request(
         self, session: Union[AsyncSession, "CredentialBase"], *, override_headers: dict | None = None
@@ -76,7 +88,7 @@ class Upscale(ApiBaseModel):
         :raises APIError: any other error status.
         :raises DataSerializationError: the response holds no image.
         """
-        from .generate_image import build_multipart_request
+        from .generate_image import build_multipart_request, decode_image_json
 
         request_data = {"image": "image", "model": self.model, "declared_blur_sigma": self.declared_blur_sigma}
         body, content_type = build_multipart_request(
@@ -97,6 +109,20 @@ class Upscale(ApiBaseModel):
         if response.status_code >= 400:
             self._raise_for_status(response.status_code, response.content, request_data)
         content = response.content
+        if (response.headers.get("Content-Type") or "").split(";")[0].strip().lower() == "application/json":
+            try:
+                images, samples = decode_image_json(content)
+                if len(images) != 1:
+                    raise ValueError("Expected one upscale result")
+            except ValueError as exc:
+                raise DataSerializationError(
+                    "Invalid upscale JSON", request=request_data, response={}, code=response.status_code
+                ) from exc
+            return UpscaleResp(
+                meta=UpscaleResp.RequestParams(endpoint=self.base_url, raw_request=request_data),
+                files=images[0],
+                sample=samples[0],
+            )
         try:
             with ZipFile(BytesIO(content)) as zf:
                 files = [(name, zf.read(name)) for name in zf.namelist()]

@@ -6,7 +6,8 @@ import pathlib
 from dotenv import load_dotenv
 from pydantic import SecretStr
 
-from novelai_python import ApiCredential, APIError, GenerateImageInfer, ImageGenerateResp, Login
+from novelai_python import ApiCredential, APIError, EncodeVibe, GenerateImageInfer, ImageGenerateResp, Login
+from novelai_python.sdk.ai._enum import get_supported_params
 from novelai_python.sdk.ai.generate_image import Action, Model, Sampler
 from novelai_python.tool.paint_mask import create_mask_from_sketch
 from novelai_python.utils.useful import enum_to_list
@@ -55,18 +56,24 @@ async def generate(
             reference_image = f.read()
         with open(mask_path, "rb") as f:
             mask = f.read()
+        model = Model.NAI_DIFFUSION_4_5_CURATED_INPAINTING
+        if get_supported_params(model).encodedVibes:
+            vibe = await EncodeVibe(image=reference_image, model=model, information_extracted=1.0).request(credential)
+            ref_images = [vibe.vibe_b64]
+            ref_info = None
+        else:
+            ref_images = [reference_image]
+            ref_info = [1.0]
         agent = GenerateImageInfer.build_infill(
             prompt=prompt,
-            model=Model.NAI_DIFFUSION_3_INPAINTING,
+            model=model,
             sampler=Sampler.K_DPMPP_SDE,
             image=image,
             mask=mask,
             strength=0.6,
-
-            reference_image_multiple=[reference_image],
+            reference_image_multiple=ref_images,
             reference_strength_multiple=[0.9],
-            reference_information_extracted_multiple=[1],
-
+            reference_information_extracted_multiple=ref_info,
             add_original_image=True,  # This Not affect the vibe generation
             qualityToggle=True,
         )

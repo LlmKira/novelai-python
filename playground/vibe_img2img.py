@@ -6,7 +6,8 @@ import pathlib
 from dotenv import load_dotenv
 from pydantic import SecretStr
 
-from novelai_python import APIError, GenerateImageInfer, ImageGenerateResp, JwtCredential, LoginCredential
+from novelai_python import APIError, EncodeVibe, GenerateImageInfer, ImageGenerateResp, JwtCredential, LoginCredential
+from novelai_python.sdk.ai._enum import Model, get_supported_params
 from novelai_python.sdk.ai.generate_image import Action, Sampler
 from novelai_python.utils.useful import enum_to_list
 
@@ -36,14 +37,25 @@ async def generate(
             image = f.read()
         with open(reference_image_path, "rb") as f:
             reference_image = f.read()
+        model = Model.NAI_DIFFUSION_4_5_FULL
+        if get_supported_params(model).encodedVibes:
+            vibe = await EncodeVibe(image=reference_image, model=model, information_extracted=1.0).request(
+                _login_credential
+            )
+            ref_images = [vibe.vibe_b64]
+            ref_info = None
+        else:
+            ref_images = [reference_image]
+            ref_info = [1.0]
         agent = GenerateImageInfer.build_img2img(
             prompt=prompt,
+            model=model,
             sampler=Sampler.K_DPMPP_SDE,
             image=image,
             strength=0.6,
-            reference_image_multiple=[reference_image],
+            reference_image_multiple=ref_images,
             reference_strength_multiple=[0.9],
-            reference_information_extracted_multiple=[1],
+            reference_information_extracted_multiple=ref_info,
             add_original_image=True,  # This Not affect the vibe generation
             qualityToggle=True,
         )

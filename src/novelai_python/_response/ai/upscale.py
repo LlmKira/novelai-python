@@ -6,6 +6,7 @@
 from pydantic import BaseModel
 
 from ..schema import RespBase
+from .generate_image import ImageInfo
 
 
 class UpscaleResp(RespBase):
@@ -13,5 +14,6 @@ class UpscaleResp(RespBase):
         endpoint: str
         raw_request: dict | None = None
 
+    sample: ImageInfo | None = None
     meta: RequestParams
     files: tuple[str, bytes] | None = None
