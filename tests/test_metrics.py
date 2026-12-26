@@ -332,6 +332,51 @@ async def test_suggest_tags_and_the_openai_stream_are_observed(metrics):
     assert _value(metrics, "novelai_requests_total", status="200", **labels) == 1
 
 
+@pytest.mark.asyncio
+async def test_image_stream_failures_report_stream_error(metrics):
+    from novelai_python import APIError
+    from novelai_python._exceptions import DataSerializationError
+    from novelai_python.metrics import STATUS_STREAM_ERROR
+
+    gen = GenerateImageInfer.build_generate("1girl")
+
+    async def truncated_msgpack():
+        yield b"\x00\x00\x00\x10abc"
+
+    msgpack_resp = _response(200, b"", "application/octet-stream")
+    msgpack_resp.aiter_content = truncated_msgpack
+    with pytest.raises(APIError) as e1:
+        async for _ in gen.request_stream(_mock_session(msgpack_resp)):
+            pass
+    assert e1.value.request["model"] == "nai-diffusion-5-full"
+
+    async def truncated_sse():
+        yield b'data: {"event_type": "final"}'
+
+    sse_cut = _response(200, b"", "text/event-stream")
+    sse_cut.aiter_lines = truncated_sse
+    with pytest.raises(APIError) as e2:
+        async for _ in gen.request_stream(_mock_session(sse_cut), stream_format="sse"):
+            pass
+    assert e2.value.request["model"] == "nai-diffusion-5-full"
+
+    async def invalid_sse():
+        yield b"data: not-json"
+        yield b""
+
+    sse_bad = _response(200, b"", "text/event-stream")
+    sse_bad.aiter_lines = invalid_sse
+    with pytest.raises(DataSerializationError) as e3:
+        async for _ in gen.request_stream(_mock_session(sse_bad), stream_format="sse"):
+            pass
+    assert e3.value.request["model"] == "nai-diffusion-5-full"
+
+    labels = {"endpoint": "/ai/generate-image-stream", "model": "nai-diffusion-5-full"}
+    assert _value(metrics, "novelai_requests_total", status=STATUS_STREAM_ERROR, **labels) == 3
+    assert _value(metrics, "novelai_requests_total", status="200", **labels) is None
+    assert _value(metrics, "novelai_last_success_timestamp_seconds", endpoint="/ai/generate-image-stream") is None
+
+
 def test_retry_backoff_grows_and_is_jittered(monkeypatch):
     waits = []
     calls = []

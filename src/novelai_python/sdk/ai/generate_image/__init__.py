@@ -15,7 +15,7 @@ from collections.abc import AsyncIterator
 from copy import deepcopy
 from enum import Enum
 from io import BytesIO
-from typing import TYPE_CHECKING, Union, override
+from typing import TYPE_CHECKING, Literal, Union, override
 from zipfile import BadZipFile, ZipFile
 
 import curl_cffi
@@ -61,7 +61,7 @@ from novelai_python.sdk.ai._enum import (
 )
 
 from ...._exceptions import APIError, AuthError, ConcurrentGenerationError, DataSerializationError, SessionHttpError
-from ...._response.ai.generate_image import ImageGenerateResp, ImageStreamEvent, RequestParams
+from ...._response.ai.generate_image import ImageGenerateResp, ImageInfo, ImageStreamEvent, RequestParams
 from ....credential import CredentialBase
 from ....metrics import STATUS_STREAM_ERROR, observe_retry
 from ....utils import try_jsonfy
@@ -107,6 +107,29 @@ def _sniff_image_extension(data: bytes) -> str | None:
     if data[:3] == b"\xff\xd8\xff":
         return "jpg"
     return None
+
+
+def decode_image_json(payload: bytes) -> tuple[list[tuple[str, bytes]], list[ImageInfo]]:
+    """Decode opt-in JSON responses, preserving server indices and seeds in response order."""
+    doc = json.loads(payload)
+    rows = doc.get("images") if isinstance(doc, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Missing image list")
+    files: list[tuple[str, bytes]] = []
+    samples: list[ImageInfo] = []
+    seen: set[int] = set()
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("image"), str):
+            raise ValueError("Invalid image record")
+        info = ImageInfo.model_validate(row)
+        content = base64.b64decode(row["image"], validate=True)
+        suffix = _sniff_image_extension(content)
+        if suffix not in {"png", "webp"} or info.index in seen:
+            raise ValueError("Invalid image or duplicate index")
+        seen.add(info.index)
+        files.append((f"image_{info.index}.{suffix}", content))
+        samples.append(info)
+    return files, samples
 
 
 def build_multipart_request(request_json: bytes, files: list[tuple[str, bytes]] | None = None) -> tuple[bytes, str]:
@@ -560,9 +583,10 @@ class GenerateImageInfer(ApiBaseModel):
         if get_model_group(self.model) == ModelGroups.STABLE_DIFFUSION:
             self.parameters.uncond_scale = None
 
-        # Remove noise_schedule and cfg_rescale if not supported
-        if not get_supported_params(self.model).noiseSchedule:
+        caps = get_supported_params(self.model)
+        if not caps.cfgRescale:
             self.parameters.cfg_rescale = None
+        if not caps.noiseSchedule:
             self.parameters.noise_schedule = None
 
         if (self.model in INPAINTING_MODEL_LIST) and (self.parameters.sampler in [Sampler.DDIM, Sampler.DDIM_V3]):
@@ -602,19 +626,7 @@ class GenerateImageInfer(ApiBaseModel):
             self.parameters.deliberate_euler_ancestral_bug = False
             self.parameters.prefer_brownian = True
 
-        base_sigma = self.parameters.skip_cfg_above_sigma
-        if base_sigma is not None:
-            scale_divisor, weight = (1, 3) if self.model == Model.DALLE_MINI else (8, 4)
-            dimensions_scaled = [
-                math.floor(self.parameters.width) / scale_divisor,
-                math.floor(self.parameters.height) / scale_divisor,
-            ]
-            # 初始化参考值 reference_value，用于标准化计算动态系数
-            reference_value = 4 * math.floor(104) * math.floor(152)
-            # 计算动态系数 dynamic_factor 并用于调整 skip_cfg_above_sigma
-            dynamic_factor = ((weight * dimensions_scaled[0] * dimensions_scaled[1]) / reference_value) ** 0.5
-            self.parameters.skip_cfg_above_sigma = math.ceil(base_sigma * dynamic_factor)
-
+        # An explicit sigma is already the final wire value, including on queue reload.
         if not get_supported_params(self.model).cfgDelay:
             self.parameters.skip_cfg_above_sigma = None
 
@@ -629,7 +641,9 @@ class GenerateImageInfer(ApiBaseModel):
             self.endpoint = "http://custom-exposed-full-inpaint-anime-v4-staging.ai.svc.cluster.local/"
 
         # == Noise Schedule ==
-        if self.parameters.noise_schedule is None:
+        if is_v5_model(self.model):
+            self.parameters.noise_schedule = NoiseSchedule.KARRAS
+        elif self.parameters.noise_schedule is None:
             self.parameters.noise_schedule = get_default_noise_schedule(self.parameters.sampler)
         supported_noise_schedule = get_supported_noise_schedule(sample_type=self.parameters.sampler, model=self.model)
         if supported_noise_schedule:
@@ -814,11 +828,10 @@ class GenerateImageInfer(ApiBaseModel):
         color_correct = getattr(meta, "color_correct", None)
         if action == Action.IMG2IMG and color_correct is not None:
             infer.parameters.color_correct = color_correct  # the validators force True for img2img
-        # The metadata keeps the value the server got, already scaled to the image size;
-        # setting it before the validators would scale it twice.
+        # Metadata stores the final threshold, including any fractional part.
         if get_supported_params(model).cfgDelay:
             sigma = meta.skip_cfg_above_sigma
-            infer.parameters.skip_cfg_above_sigma = None if sigma is None else math.ceil(sigma)
+            infer.parameters.skip_cfg_above_sigma = sigma
         if infer.parameters.v4_prompt is not None and "use_coords" in v4p:
             infer.parameters.use_coords = infer.parameters.v4_prompt.use_coords = bool(v4p["use_coords"])
         return infer
@@ -877,7 +890,13 @@ class GenerateImageInfer(ApiBaseModel):
         if decrisp_mode is not None:
             params.dynamic_thresholding = decrisp_mode
         if variety_boost is not None:
-            params.skip_cfg_above_sigma = get_supported_params(model).cfgDelaySigma if variety_boost else None
+            # Scale only a UI toggle. Raw parameters and metadata already carry the final threshold.
+            params.skip_cfg_above_sigma = None
+            caps = get_supported_params(model)
+            if variety_boost and caps.cfgDelay:
+                divisor, weight = (1, 3) if as_model(model) == Model.DALLE_MINI else (8, 4)
+                area = weight * (params.width // divisor) * (params.height // divisor)
+                params.skip_cfg_above_sigma = math.ceil(caps.cfgDelaySigma * math.sqrt(area / (4 * 104 * 152)))
 
     @staticmethod
     def build_generate(
@@ -1159,20 +1178,30 @@ class GenerateImageInfer(ApiBaseModel):
             resolved.check(self.parameters.n_samples)
         return resolved
 
-    def _build_body(self, *, stream: bool) -> tuple[dict, bytes, str]:
+    def _build_body(
+        self, *, stream: bool, stream_format: Literal["msgpack", "sse"] = "msgpack"
+    ) -> tuple[dict, bytes, str]:
         """(request data, body, content type) of a generate-image call, the same for both endpoints."""
         request_data = self.model_dump(mode="json", exclude_none=True)
         # auto_text travels in a serialized request (the server reads it) but is not an API field
         request_data.pop("auto_text", None)
+        # Params are mutable. Enforce the web constraints even after a caller edits a built request.
+        if is_v5_model(self.model):
+            params = request_data["parameters"]
+            params["noise_schedule"] = NoiseSchedule.KARRAS.value
+            params["skip_cfg_above_sigma"] = None
+            if self.model in V5_MEDIUM_MODEL_LIST:
+                params.pop("cfg_rescale", None)
+                params.update(steps=14, sampler=Sampler.K_EULER_ANCESTRAL.value, ucPresetId="heavy")
         if self.parameters.params_version < 4:
             if stream:
-                request_data["parameters"]["stream"] = "msgpack"
+                request_data["parameters"]["stream"] = stream_format
             return request_data, json.dumps(request_data).encode("utf-8"), "application/json"
         # the web client sends this key as null, and wraps the call in multipart/form-data
         # with every image as its own part
         request_data["parameters"].setdefault("skip_cfg_above_sigma", None)
         if stream:
-            request_data["parameters"]["stream"] = "msgpack"
+            request_data["parameters"]["stream"] = stream_format
         files = split_image_parts(request_data)
         body, content_type = build_multipart_request(json.dumps(request_data).encode("utf-8"), files)
         return request_data, body, content_type
@@ -1188,10 +1217,66 @@ class GenerateImageInfer(ApiBaseModel):
             del buffer[: 4 + length]
             yield msgpack.unpackb(frame, raw=False)
 
+    @classmethod
+    async def _stream_frames(cls, response, *, request_data: dict | None = None) -> AsyncIterator[dict]:
+        req = request_data if request_data is not None else {}
+        media = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if media == "text/event-stream":
+            event_type = ""
+            data: list[str] = []
+            async for raw in response.aiter_lines():
+                try:
+                    line = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+                except UnicodeDecodeError as exc:
+                    raise DataSerializationError(
+                        "Invalid image SSE event", request=req, code=response.status_code, response={}
+                    ) from exc
+                if line:
+                    key, sep, value = line.partition(":")
+                    if sep and key == "event":
+                        event_type = value.strip()
+                    if sep and key == "data":
+                        data.append(value.removeprefix(" "))
+                    continue
+                if data:
+                    try:
+                        frame = json.loads("\n".join(data))
+                        if not isinstance(frame, dict):
+                            raise ValueError("Invalid SSE frame")
+                        if not frame.get("event_type"):
+                            frame["event_type"] = event_type
+                        if isinstance(frame.get("image"), str):
+                            frame["image"] = base64.b64decode(frame["image"], validate=True)
+                    except ValueError as exc:
+                        raise DataSerializationError(
+                            "Invalid image SSE event", request=req, code=response.status_code, response={}
+                        ) from exc
+                    yield frame
+                data.clear()
+                event_type = ""
+            if data:
+                raise APIError(
+                    "The image stream ended inside a frame", request=req, code=response.status_code, response=None
+                )
+            return
+        buffer = bytearray()
+        async for chunk in response.aiter_content():
+            buffer.extend(chunk)
+            for frame in cls._iter_msgpack_frames(buffer):
+                yield frame
+        if buffer:
+            raise APIError(
+                f"The image stream ended inside a frame ({len(buffer)} bytes left)",
+                request=req,
+                code=response.status_code,
+                response=None,
+            )
+
     async def request_stream(
         self,
         session: Union[AsyncSession, "CredentialBase"],
         *,
+        stream_format: Literal["msgpack", "sse"] = "msgpack",
         override_headers: dict | None = None,
         limiter: DailyImageLimiter | bool | None = None,
         pacer: RequestPacer | bool | None = None,
@@ -1201,6 +1286,7 @@ class GenerateImageInfer(ApiBaseModel):
         the way the web client does for models with ``streamedResponses`` (V5 family).
 
         Yields ImageStreamEvent; ``event.is_final`` carries the finished sample bytes.
+        :param stream_format: length-prefixed msgpack (default) or server-sent events.
 
         :param session: Async session object or credential-based session.
         :param override_headers: Headers to override the default headers.
@@ -1210,7 +1296,9 @@ class GenerateImageInfer(ApiBaseModel):
         :raises APIError / AuthError / ConcurrentGenerationError / SessionHttpError: as :meth:`request`.
         """
         limiter = self._resolve_limiter(limiter)
-        request_data, body, content_type = self._build_body(stream=True)
+        if stream_format not in ("msgpack", "sse"):
+            raise ValueError("Invalid image stream format")
+        request_data, body, content_type = self._build_body(stream=True, stream_format=stream_format)
         async with paced(pacer), observed_session(session, self.stream_url, self.model) as (sess, observed):
             if override_headers:
                 sess.headers.clear()
@@ -1233,10 +1321,8 @@ class GenerateImageInfer(ApiBaseModel):
                             self._legacy_400_as_auth,
                         )
 
-                    buffer = bytearray()
-                    async for chunk in response.aiter_content():
-                        buffer.extend(chunk)
-                        for frame in self._iter_msgpack_frames(buffer):
+                    try:
+                        async for frame in self._stream_frames(response, request_data=request_data):
                             event = ImageStreamEvent(
                                 event_type=str(frame.get("event_type", "")),
                                 samp_ix=int(frame.get("samp_ix", 0) or 0),
@@ -1249,7 +1335,6 @@ class GenerateImageInfer(ApiBaseModel):
                                 # NovelAI fails mid-stream with HTTP 200 and an error frame, e.g.
                                 # {event_type: error, code: 500, message: "Error generating image..."}
                                 code = frame.get("code") or 500
-                                observed.report(STATUS_STREAM_ERROR)
                                 raise APIError(
                                     event.message or "Error event in the image stream",
                                     request=request_data,
@@ -1263,14 +1348,9 @@ class GenerateImageInfer(ApiBaseModel):
                                     limiter.consume(1)
                                     observed.observe_limiter(limiter)
                             yield event
-                    if buffer:
+                    except APIError:
                         observed.report(STATUS_STREAM_ERROR)
-                        raise APIError(
-                            f"The image stream ended inside a frame ({len(buffer)} bytes left)",
-                            request=request_data,
-                            code=response.status_code,
-                            response=None,
-                        )
+                        raise
                 finally:
                     await close_stream(response)
             except curl_cffi.requests.errors.RequestsError as exc:
@@ -1316,20 +1396,8 @@ class GenerateImageInfer(ApiBaseModel):
                 sess.headers.clear()
                 sess.headers.update(override_headers)
 
-            # Log the request data (sanitize sensitive content)
-            try:
-                log_data = deepcopy(request_data)
-                if self.parameters.image:
-                    log_data["parameters"]["image"] = "base64 data hidden"
-                if self.parameters.mask:
-                    log_data["parameters"]["mask"] = "base64 data hidden"
-                if self.parameters.reference_image_multiple:
-                    log_data["parameters"]["reference_image_multiple"] = ["base64 data hidden"] * len(
-                        self.parameters.reference_image_multiple
-                    )
-                logger.debug(f"Request Data: {json.dumps(log_data, indent=2)}")
-            except Exception as e:
-                logger.warning(f"Failed to log request data: {e}")
+            # Keep prompts and image payloads out of debug logs.
+            logger.debug("Image generation model=%s action=%s", self.model, self.action)
 
             # Perform request and handle response
             try:
@@ -1342,7 +1410,10 @@ class GenerateImageInfer(ApiBaseModel):
                 )
                 # Validate response content type and status code
                 response_type = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                if response_type not in ZIP_CONTENT_TYPES + IMAGE_CONTENT_TYPES or response.status_code >= 400:
+                if (
+                    response_type not in ZIP_CONTENT_TYPES + IMAGE_CONTENT_TYPES + ("application/json",)
+                    or response.status_code >= 400
+                ):
                     self._raise_for_status(
                         response.status_code,
                         response.content,
@@ -1350,11 +1421,22 @@ class GenerateImageInfer(ApiBaseModel):
                         self._legacy_400_as_auth,
                     )
 
-                # Unpack the ZIP response (or accept a bare image, which V5 may return for webp)
+                # Unpack the response (opt-in JSON, bare image, or ZIP)
                 try:
                     unzip_content = []
-                    bare_ext = _sniff_image_extension(response.content)
-                    if bare_ext:
+                    samples = None
+                    if response_type == "application/json":
+                        try:
+                            unzip_content, samples = decode_image_json(response.content)
+                        except ValueError as e:
+                            logger.exception("The response content is not a valid image JSON payload.")
+                            raise DataSerializationError(
+                                "Invalid image JSON received from the API.",
+                                request=request_data,
+                                response={},
+                                code=response.status_code,
+                            ) from e
+                    elif bare_ext := _sniff_image_extension(response.content):
                         unzip_content.append((f"image_0.{bare_ext}", response.content))
                     else:
                         zip_file = ZipFile(BytesIO(response.content))
@@ -1362,7 +1444,7 @@ class GenerateImageInfer(ApiBaseModel):
                             file_list = zf.namelist()
                             if not file_list:
                                 raise DataSerializationError(
-                                    message="The ZIP response contains no files.",
+                                    "The ZIP response contains no files.",
                                     request=request_data,
                                     response=try_jsonfy(response.content),
                                     code=response.status_code,
@@ -1380,20 +1462,23 @@ class GenerateImageInfer(ApiBaseModel):
                             raw_request=request_data,
                         ),
                         files=unzip_content,
+                        samples=samples,
                     )
+                except DataSerializationError:
+                    raise
                 except BadZipFile as e:
                     # Invalid ZIP file - indicate serialization error
                     logger.exception("The response content is not a valid ZIP file.")
                     raise DataSerializationError(
-                        message="Invalid ZIP file received from the API.",
+                        "Invalid ZIP file received from the API.",
                         request=request_data,
                         response={},
                         code=response.status_code,
                     ) from e
                 except Exception as e:
-                    logger.exception("Unexpected error while unpacking ZIP response.")
+                    logger.exception("Unexpected error while unpacking image response.")
                     raise DataSerializationError(
-                        message="An unexpected error occurred while processing ZIP data.",
+                        "An unexpected error occurred while processing image response data.",
                         request=request_data,
                         response={},
                         code=response.status_code,

@@ -350,3 +350,222 @@ async def test_400_is_a_validation_error_on_the_newer_endpoints():
             await request.request(_session(response))
         assert not isinstance(e.value, AuthError)
         assert e.value.message == "bad input"
+
+
+@pytest.mark.asyncio
+async def test_image_json_accept_keeps_index_seed_and_bytes():
+    import base64
+
+    from novelai_python.sdk.ai.upscale import Upscale
+
+    png = b"\x89PNG\r\n\x1a\nexample"
+    record = {"image": base64.b64encode(png).decode(), "index": 0, "seed": 123}
+    raw = json.dumps({"images": [record]}).encode()
+    session = _session(_response(status=201, content=raw, content_type="application/json; charset=utf-8"))
+    gen = GenerateImageInfer.build_generate("a lake", model=Model.NAI_DIFFUSION_4_5_FULL)
+    reply = await gen.request(session, override_headers={"Accept": "application/json"})
+    assert reply.files == [("image_0.png", png)]
+    assert reply.samples[0].model_dump() == {"index": 0, "seed": 123}
+    up = Upscale(image=png, width=832, height=1216)
+    result = await up.request(_session(_response(content=raw)))
+    assert result.files == ("image_0.png", png)
+    assert result.sample == reply.samples[0]
+
+
+@pytest.mark.parametrize(
+    "records", [None, [], [{}], [{"image": "%%%", "seed": 42, "index": 0}], [{"image": "Zm9v", "seed": 42, "index": 0}]]
+)
+def test_bad_json_images_are_not_returned(records):
+    from novelai_python.sdk.ai.generate_image import decode_image_json
+
+    with pytest.raises(ValueError):
+        decode_image_json(json.dumps({"images": records}).encode())
+
+
+def test_json_image_order_is_independent_of_sample_number():
+    import base64
+
+    from novelai_python.sdk.ai.generate_image import decode_image_json
+
+    record = {"image": base64.b64encode(b"RIFF....WEBP").decode(), "index": 1, "seed": 70}
+    files, samples = decode_image_json(json.dumps({"images": [record, dict(record, index=0, seed=12)]}).encode())
+    assert [f[0] for f in files] == ["image_1.webp", "image_0.webp"]
+    assert [s.seed for s in samples] == [70, 12]
+    with pytest.raises(ValueError):
+        decode_image_json(json.dumps({"images": [record, record]}).encode())
+
+
+def test_fractional_sigma_is_a_wire_value():
+    req = GenerateImageInfer.build_generate(
+        "a lake", model=Model.NAI_DIFFUSION_4_5_FULL, width=512, height=512, variety_boost=True
+    )
+    threshold = req.parameters.skip_cfg_above_sigma
+    assert threshold and threshold < 58
+    for value in (threshold, 19.375, 0):
+        req.parameters.skip_cfg_above_sigma = value
+        for _ in range(3):
+            req = GenerateImageInfer.model_validate(req.model_dump(mode="json"))
+        assert req._build_body(stream=False)[0]["parameters"]["skip_cfg_above_sigma"] == value
+
+
+@pytest.mark.parametrize("prompt", ["lake", ["lake", "sea"], [0, 2, 3], [[3, 4], [1]]])
+def test_oa_prompt_variants(prompt):
+    from novelai_python.sdk.ai.openai_compat import OAICompletion, OAITokenCount
+
+    assert OAICompletion(model="test", prompt=prompt)._body(False)["prompt"] == prompt
+    assert OAITokenCount(model="test", prompt=prompt).model_dump()["prompt"] == prompt
+
+
+def test_single_tag_and_legacy_array():
+    from novelai_python._response.ai.generate_image import SuggestTagsResp
+
+    tag = {"tag": "sea", "confidence": 0.9, "count": 23}
+    assert SuggestTagsResp.model_validate({"tags": tag}) == SuggestTagsResp.model_validate({"tags": [tag]})
+
+
+@pytest.mark.asyncio
+async def test_lm_text_and_logprobs_preserved():
+    from novelai_python.sdk.ai.generate import LLM
+    from novelai_python.sdk.ai.generate._schema import AdvanceLLMSetting, LLMGenerationParams
+
+    with mock.patch("novelai_python.sdk.ai.generate.get_tokenizer") as get:
+        get.return_value.total_tokens.return_value = 65536
+        get.return_value.encode.return_value = [1]
+        req = LLM(
+            input="hello",
+            advanced_setting=AdvanceLLMSetting(use_string=True, num_logprobs=3),
+            parameters=LLMGenerationParams(max_length=180),
+            n_samples=1,
+        )
+    probs = [{"chosen": None, "before": None, "after": None}]
+    session = _session(_response(content=json.dumps({"output": "world", "logprobs": probs}).encode()))
+    answer = await req.request(session)
+    data = session.post.call_args.kwargs["json"]
+    assert data["n_samples"] == 1 and data["input"] == "hello" and data["parameters"]["num_logprobs"] == 3
+    assert answer.text == "world" and answer.logprobs == probs
+
+
+@pytest.mark.asyncio
+async def test_image_sse_and_cleanup():
+    response = _response(content_type="text/event-stream; charset=utf-8")
+
+    async def lines():
+        for line in (b": keepalive", b"", b"event: final", b'data: {"samp_ix":0,', b'data: "image":"aW1n"}', b""):
+            yield line
+
+    response.aiter_lines = lines
+    gen = GenerateImageInfer.build_generate("lake", model=Model.NAI_DIFFUSION_4_5_FULL)
+    session = _session(response)
+    events = [event async for event in gen.request_stream(session, stream_format="sse")]
+    assert len(events) == 1 and events[0].is_final and events[0].image == b"img"
+    assert b'"stream": "sse"' in session.post.call_args.kwargs["data"]
+    response.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_image_sse_truncated():
+    response = _response(content_type="text/event-stream")
+
+    async def lines():
+        yield b'data: {"event_type": "final"}'
+
+    response.aiter_lines = lines
+    gen = GenerateImageInfer.build_generate("lake", model=Model.NAI_DIFFUSION_4_5_FULL)
+    with pytest.raises(APIError, match="inside a frame"):
+        async for _ in gen.request_stream(_session(response), stream_format="sse"):
+            pytest.fail("Incomplete SSE event")
+    response.aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "key,upper",
+    [
+        ("max_length", 2048),
+        ("min_length", 2048),
+        ("temperature", 100),
+        ("min_p", 1),
+        ("repetition_penalty_range", 8192),
+        ("repetition_penalty_frequency", 16),
+        ("top_g", 65536),
+    ],
+)
+def test_sampling_bounds(key, upper):
+    from novelai_python.sdk.ai.generate._schema import LLMGenerationParams
+
+    LLMGenerationParams.model_validate({key: upper})
+    with pytest.raises(ValueError):
+        LLMGenerationParams.model_validate({key: upper + 1})
+
+
+@pytest.mark.asyncio
+async def test_lm_stream_preserves_use_string_and_build_n_samples():
+    from novelai_python.sdk.ai.generate import LLM
+    from novelai_python.sdk.ai.generate._schema import AdvanceLLMSetting
+    from novelai_python.sdk.ai.generate_stream import LLMStream
+
+    with mock.patch("novelai_python.sdk.ai.generate.get_tokenizer") as get:
+        get.return_value.total_tokens.return_value = 65536
+        get.return_value.encode.return_value = [1]
+        assert LLM.build("hello", n_samples=2).n_samples == 2
+        stream_req = LLMStream.build("hello", advanced_setting=AdvanceLLMSetting(use_string=True), n_samples=2)
+
+    response = _response(content_type="text/event-stream")
+
+    async def lines():
+        yield b'data: {"token": " world", "ptr": 0, "final": true, "logprobs": null}'
+
+    response.aiter_lines = lines
+    session = _session(response)
+    chunks = [chunk async for chunk in stream_req.request(session)]
+    sent = session.post.call_args.kwargs["json"]
+    assert sent["n_samples"] == 2 and sent["input"] == "hello" and sent["parameters"]["use_string"] is True
+    assert [c.text for c in chunks] == [" world"]
+    response.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_image_json_and_empty_zip_errors_keep_their_reason():
+    import zipfile
+
+    from novelai_python._exceptions import DataSerializationError
+
+    gen = GenerateImageInfer.build_generate("a lake", model=Model.NAI_DIFFUSION_4_5_FULL)
+    bad_json = _response(content=b'{"images": []}', content_type="application/json")
+    with pytest.raises(DataSerializationError, match="Invalid image JSON"):
+        await gen.request(_session(bad_json))
+
+    empty_zip = io.BytesIO()
+    with zipfile.ZipFile(empty_zip, "w"):
+        pass
+    zip_resp = _response(content=empty_zip.getvalue(), content_type="application/zip")
+    with pytest.raises(DataSerializationError, match="contains no files"):
+        await gen.request(_session(zip_resp))
+
+
+@pytest.mark.asyncio
+async def test_image_sse_empty_event_type_and_bad_utf8():
+    from novelai_python._exceptions import DataSerializationError
+
+    gen = GenerateImageInfer.build_generate("lake", model=Model.NAI_DIFFUSION_4_5_FULL)
+
+    resp_empty = _response(content_type="text/event-stream")
+
+    async def lines_empty():
+        for line in (b"event: final", b'data: {"event_type": "", "samp_ix": 0, "image": "aW1n"}', b""):
+            yield line
+
+    resp_empty.aiter_lines = lines_empty
+    events = [event async for event in gen.request_stream(_session(resp_empty), stream_format="sse")]
+    assert len(events) == 1 and events[0].is_final and events[0].image == b"img"
+
+    resp_bad = _response(content_type="text/event-stream")
+
+    async def lines_bad():
+        yield b"\xff"
+
+    resp_bad.aiter_lines = lines_bad
+    with pytest.raises(DataSerializationError) as err:
+        async for _ in gen.request_stream(_session(resp_bad), stream_format="sse"):
+            pytest.fail("Invalid UTF-8 SSE line should fail")
+    assert err.value.request["model"] == Model.NAI_DIFFUSION_4_5_FULL.value
+    resp_bad.aclose.assert_awaited_once()

@@ -225,7 +225,14 @@ def test_download_file_is_atomic(tmp_path):
     target = tmp_path / "clip_tokenizer.def"
     download_file("https://example.invalid/x", target, Session())
     assert target.read_bytes() == b"tokenizer"
-    assert target.stat().st_mode & 0o777 == 0o644
+    # Windows chmod exposes only the read-only attribute, not POSIX group/other bits.
+    import os
+    import stat
+
+    if os.name == "nt":
+        assert target.stat().st_mode & stat.S_IWRITE
+    else:
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
     assert not list(tmp_path.glob(".*.tmp"))
 
 

@@ -41,7 +41,7 @@ class SubscriptionUsage(BaseModel):
     bar is below zero every V5 generation costs Anlas until it refills."""
 
     percent: int = Field(default=0, description="Usage bar level, may exceed 100 after bonuses")
-    purchasedPercent: int = Field(default=0, description="Bought extra usage on top of the bar, 0-300 %")
+    purchasedPercent: int = Field(default=0, description="Bought extra usage on top of the bar, 0-400 %")
     isNegative: bool = Field(default=False, description="Bar is below zero: V5 now costs Anlas")
     timeUntilNextPercent: int | None = Field(
         default=None, description="Seconds per +1 %; 0 while the refill is paused above the cap"

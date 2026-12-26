@@ -78,7 +78,7 @@ class Params(BaseModel):
     """Noise Schedule"""
     legacy_v3_extend: bool | None = False
     """Legacy V3 Extend"""
-    skip_cfg_above_sigma: int | None = None
+    skip_cfg_above_sigma: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     """Variety Boost, a new feature to improve the diversity of samples."""
     use_coords: bool = Field(default=False, description="Use Coordinates")
     """Use Coordinates"""

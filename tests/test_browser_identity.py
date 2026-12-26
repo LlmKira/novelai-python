@@ -1,4 +1,5 @@
 import pytest
+from pydantic import SecretStr
 
 from novelai_python import ApiCredential
 from novelai_python.credential._base import (
@@ -13,6 +14,8 @@ from novelai_python.credential._base import (
 @pytest.mark.parametrize(
     ("major", "captured"),
     [
+        # Chrome 159.0.8154.108 on Windows, offline browser fixture
+        (159, '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"'),
         # a real Chrome 157 on novelai.net (HAR, 2026-11-13)
         (157, '"Not-A.Brand";v="99", "Google Chrome";v="157", "Chromium";v="157"'),
         # a real Chrome 155 on novelai.net (HAR)
@@ -26,12 +29,12 @@ def test_brand_list_matches_captured_chrome(major, captured):
 
 
 def test_headers_match_the_captured_web_client():
-    # request headers of /ai/generate-image from Chrome 157 on Windows (HAR, 2026-11-13), language aside
+    # Existing request shape with versioned fields checked in desktop Chrome 159 on Windows.
     captured = {
         "accept": "*/*",
         "origin": "https://novelai.net",
         "referer": "https://novelai.net/",
-        "sec-ch-ua": '"Not-A.Brand";v="99", "Google Chrome";v="157", "Chromium";v="157"',
+        "sec-ch-ua": '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"',
         "sec-ch-ua-mobile": "?0",
         "sec-ch-ua-platform": '"Windows"',
         "sec-fetch-dest": "empty",
@@ -39,13 +42,13 @@ def test_headers_match_the_captured_web_client():
         "sec-fetch-site": "same-site",
         "user-agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/157.0.0.0 Safari/537.36"
+            "Chrome/159.0.0.0 Safari/537.36"
         ),
     }
     headers = browser_headers()
     assert {k: headers[k] for k in captured} == captured
     assert headers["accept-language"] == "en-US,en;q=0.9"
-    assert CHROME_MAJOR_VERSION == "157"
+    assert CHROME_MAJOR_VERSION == "159"
 
 
 def test_accept_language_presets():
@@ -58,9 +61,11 @@ def test_accept_language_presets():
 
 @pytest.mark.asyncio
 async def test_credential_sends_its_language():
-    session = await ApiCredential(api_token="pst-a", accept_language="en-sg").get_session()
-    assert session.headers["accept-language"] == "en-SG,en;q=0.9"
-    await session.close()
-    session = await ApiCredential(api_token="pst-a").get_session()
-    assert session.headers["accept-language"] == "en-US,en;q=0.9"
-    await session.close()
+    token = SecretStr("pst-a")
+    default = browser_headers()
+    async with await ApiCredential(api_token=token, accept_language="en-sg").get_session() as session:
+        assert session.headers["accept-language"] == "en-SG,en;q=0.9"
+        assert session.headers["user-agent"] == default["user-agent"]
+        assert session.headers["sec-ch-ua"] == default["sec-ch-ua"]
+    async with await ApiCredential(api_token=token).get_session() as session:
+        assert session.headers["accept-language"] == "en-US,en;q=0.9"

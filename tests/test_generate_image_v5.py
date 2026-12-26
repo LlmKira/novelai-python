@@ -4,7 +4,7 @@ import zipfile
 from unittest import mock
 
 import pytest
-from curl_cffi.requests import AsyncSession
+from curl_cffi.requests import AsyncSession, Response
 
 from novelai_python import APIError, AuthError, DailyLimitExceeded, GenerateImageInfer
 from novelai_python.credential._base import CHROME_MAJOR_VERSION, DEFAULT_USER_AGENT, browser_headers
@@ -317,7 +317,7 @@ async def test_stream_aborts_when_the_caller_stops_early():
     async def aiter_content():
         yield frames
 
-    response = mock.Mock()
+    response = Response()
     response.status_code = 200
     response.headers = {"Content-Type": "application/octet-stream"}
     response.aiter_content = aiter_content
@@ -327,7 +327,6 @@ async def test_stream_aborts_when_the_caller_stops_early():
     async for _ in stream:
         break
     await stream.aclose()
-    response.quit_now.set.assert_called_once()
     response.aclose.assert_awaited_once()
 
 

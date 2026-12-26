@@ -36,6 +36,7 @@ class LLMStream(LLM):
         advanced_setting: AdvanceLLMSetting = AdvanceLLMSetting(),
         parameters: LLMGenerationParams | None = None,
         default_bias: bool | None = True,
+        n_samples: int | None = None,
         logprobs_count: int | None = 10,
         bias_dinkus_asterism: bool | None = False,
         prefix: str | None = "vanilla",
@@ -51,6 +52,7 @@ class LLMStream(LLM):
             advanced_setting=advanced_setting,
             parameters=parameters,
             default_bias=default_bias,
+            n_samples=n_samples,
             logprobs_count=logprobs_count,
             bias_dinkus_asterism=bias_dinkus_asterism,
             prefix=prefix,
@@ -78,7 +80,7 @@ class LLMStream(LLM):
         parameters.update(self.parameters.model_dump(mode="json", exclude_none=True).items())
         # Override
         request_data = {
-            **self.model_dump(mode="json", include={"input", "model"}),
+            **self.model_dump(mode="json", include={"input", "model", "n_samples"}, exclude_none=True),
             "parameters": parameters,
         }
         async with observed_session(session, self.base_url, self.model) as (sess, observed):
@@ -154,7 +156,11 @@ class LLMStream(LLM):
                             event_type, content = event
                             if event_type == "data":
                                 llm_stream_resp = LLMStreamResp.model_validate_json(content)
-                                llm_stream_resp.text = LLMStreamResp.decode(llm_stream_resp.token, self.model)
+                                llm_stream_resp.text = (
+                                    llm_stream_resp.token
+                                    if parameters.get("use_string")
+                                    else LLMStreamResp.decode(llm_stream_resp.token, self.model)
+                                )
                                 yield llm_stream_resp
                                 if llm_stream_resp.final:  # Stop returning when final is True
                                     break

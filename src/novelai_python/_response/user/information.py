@@ -19,6 +19,8 @@ class InformationResp(RespBase):
     accountCreatedAt: int = Field(..., description="Account creation time")
     # The upstream payload carries more account flags; keep them instead of dropping them.
     banStatus: Any | None = None
+    banMessage: str | None = None
+    allowMarketingEmails: bool | None = None
     plainTextEmail: str | None = None
     loginMethod: str | None = None
     needsAddressChange: bool | None = None
