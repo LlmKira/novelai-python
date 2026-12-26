@@ -104,7 +104,7 @@ class Upscale(ApiBaseModel):
                     raise ValueError("Expected one upscale result")
             except ValueError as exc:
                 raise DataSerializationError(
-                    message="Invalid upscale JSON", request=request_data, response={}, code=response.status_code
+                    "Invalid upscale JSON", request=request_data, response={}, code=response.status_code
                 ) from exc
             return UpscaleResp(
                 meta=UpscaleResp.RequestParams(endpoint=self.base_url, raw_request=request_data),

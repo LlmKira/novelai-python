@@ -315,6 +315,7 @@ class LLM(ApiBaseModel):
         advanced_setting: AdvanceLLMSetting = AdvanceLLMSetting(),
         parameters: LLMGenerationParams | None = None,
         default_bias: bool | None = True,
+        n_samples: int | None = None,
         logprobs_count: int | None = None,
         bias_dinkus_asterism: bool | None = False,
         prefix: str | None = "vanilla",
@@ -328,6 +329,7 @@ class LLM(ApiBaseModel):
         :param advanced_setting: AdvanceLLMSetting, default None means auto-select
         :param parameters: LLMGenerationParams, default None means auto-select, use get_model_preset
         :param default_bias: bool, default True
+        :param n_samples: int, default None
         :param logprobs_count: int, default None
         :param bias_dinkus_asterism: bool, default False
         :param prefix: str, default "vanilla"
@@ -339,6 +341,7 @@ class LLM(ApiBaseModel):
             advanced_setting=advanced_setting,
             parameters=parameters,
             default_bias=default_bias,
+            n_samples=n_samples,
             logprobs_count=logprobs_count,
             bias_dinkus_asterism=bias_dinkus_asterism,
             prefix=prefix,

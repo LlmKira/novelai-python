@@ -894,7 +894,7 @@ class GenerateImageInfer(ApiBaseModel):
             params.skip_cfg_above_sigma = None
             caps = get_supported_params(model)
             if variety_boost and caps.cfgDelay:
-                divisor, weight = (1, 3) if model == Model.DALLE_MINI else (8, 4)
+                divisor, weight = (1, 3) if as_model(model) == Model.DALLE_MINI else (8, 4)
                 area = weight * (params.width // divisor) * (params.height // divisor)
                 params.skip_cfg_above_sigma = math.ceil(caps.cfgDelaySigma * math.sqrt(area / (4 * 104 * 152)))
 
@@ -1218,13 +1218,19 @@ class GenerateImageInfer(ApiBaseModel):
             yield msgpack.unpackb(frame, raw=False)
 
     @classmethod
-    async def _stream_frames(cls, response) -> AsyncIterator[dict]:
+    async def _stream_frames(cls, response, *, request_data: dict | None = None) -> AsyncIterator[dict]:
+        req = request_data if request_data is not None else {}
         media = (response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if media == "text/event-stream":
             event_type = ""
             data: list[str] = []
             async for raw in response.aiter_lines():
-                line = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+                try:
+                    line = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+                except UnicodeDecodeError as exc:
+                    raise DataSerializationError(
+                        "Invalid image SSE event", request=req, code=response.status_code, response={}
+                    ) from exc
                 if line:
                     key, sep, value = line.partition(":")
                     if sep and key == "event":
@@ -1237,19 +1243,20 @@ class GenerateImageInfer(ApiBaseModel):
                         frame = json.loads("\n".join(data))
                         if not isinstance(frame, dict):
                             raise ValueError("Invalid SSE frame")
-                        frame.setdefault("event_type", event_type)
+                        if not frame.get("event_type"):
+                            frame["event_type"] = event_type
                         if isinstance(frame.get("image"), str):
                             frame["image"] = base64.b64decode(frame["image"], validate=True)
                     except ValueError as exc:
                         raise DataSerializationError(
-                            "Invalid image SSE event", request={}, code=response.status_code, response={}
+                            "Invalid image SSE event", request=req, code=response.status_code, response={}
                         ) from exc
                     yield frame
                 data.clear()
                 event_type = ""
             if data:
                 raise APIError(
-                    "The image stream ended inside a frame", request={}, code=response.status_code, response=None
+                    "The image stream ended inside a frame", request=req, code=response.status_code, response=None
                 )
             return
         buffer = bytearray()
@@ -1260,7 +1267,7 @@ class GenerateImageInfer(ApiBaseModel):
         if buffer:
             raise APIError(
                 f"The image stream ended inside a frame ({len(buffer)} bytes left)",
-                request={},
+                request=req,
                 code=response.status_code,
                 response=None,
             )
@@ -1314,33 +1321,36 @@ class GenerateImageInfer(ApiBaseModel):
                             self._legacy_400_as_auth,
                         )
 
-                    async for frame in self._stream_frames(response):
-                        event = ImageStreamEvent(
-                            event_type=str(frame.get("event_type", "")),
-                            samp_ix=int(frame.get("samp_ix", 0) or 0),
-                            step_ix=frame.get("step_ix"),
-                            image=frame.get("image"),
-                            message=frame.get("message"),
-                        )
-                        observed.observe_stream_frame()
-                        if event.event_type == "error":
-                            # NovelAI fails mid-stream with HTTP 200 and an error frame, e.g.
-                            # {event_type: error, code: 500, message: "Error generating image..."}
-                            code = frame.get("code") or 500
-                            observed.report(STATUS_STREAM_ERROR)
-                            raise APIError(
-                                event.message or "Error event in the image stream",
-                                request=request_data,
-                                code=code,
-                                response=frame,
+                    try:
+                        async for frame in self._stream_frames(response, request_data=request_data):
+                            event = ImageStreamEvent(
+                                event_type=str(frame.get("event_type", "")),
+                                samp_ix=int(frame.get("samp_ix", 0) or 0),
+                                step_ix=frame.get("step_ix"),
+                                image=frame.get("image"),
+                                message=frame.get("message"),
                             )
-                        if event.is_final:
-                            observed.observe_images(1)
-                            if limiter is not None:
-                                # before the yield: a caller may stop iterating at the first final image
-                                limiter.consume(1)
-                                observed.observe_limiter(limiter)
-                        yield event
+                            observed.observe_stream_frame()
+                            if event.event_type == "error":
+                                # NovelAI fails mid-stream with HTTP 200 and an error frame, e.g.
+                                # {event_type: error, code: 500, message: "Error generating image..."}
+                                code = frame.get("code") or 500
+                                raise APIError(
+                                    event.message or "Error event in the image stream",
+                                    request=request_data,
+                                    code=code,
+                                    response=frame,
+                                )
+                            if event.is_final:
+                                observed.observe_images(1)
+                                if limiter is not None:
+                                    # before the yield: a caller may stop iterating at the first final image
+                                    limiter.consume(1)
+                                    observed.observe_limiter(limiter)
+                            yield event
+                    except APIError:
+                        observed.report(STATUS_STREAM_ERROR)
+                        raise
                 finally:
                     await close_stream(response)
             except curl_cffi.requests.errors.RequestsError as exc:
@@ -1411,14 +1421,22 @@ class GenerateImageInfer(ApiBaseModel):
                         self._legacy_400_as_auth,
                     )
 
-                # Unpack the ZIP response (or accept a bare image, which V5 may return for webp)
+                # Unpack the response (opt-in JSON, bare image, or ZIP)
                 try:
                     unzip_content = []
-                    bare_ext = _sniff_image_extension(response.content)
                     samples = None
                     if response_type == "application/json":
-                        unzip_content, samples = decode_image_json(response.content)
-                    elif bare_ext:
+                        try:
+                            unzip_content, samples = decode_image_json(response.content)
+                        except ValueError as e:
+                            logger.exception("The response content is not a valid image JSON payload.")
+                            raise DataSerializationError(
+                                "Invalid image JSON received from the API.",
+                                request=request_data,
+                                response={},
+                                code=response.status_code,
+                            ) from e
+                    elif bare_ext := _sniff_image_extension(response.content):
                         unzip_content.append((f"image_0.{bare_ext}", response.content))
                     else:
                         zip_file = ZipFile(BytesIO(response.content))
@@ -1426,7 +1444,7 @@ class GenerateImageInfer(ApiBaseModel):
                             file_list = zf.namelist()
                             if not file_list:
                                 raise DataSerializationError(
-                                    message="The ZIP response contains no files.",
+                                    "The ZIP response contains no files.",
                                     request=request_data,
                                     response=try_jsonfy(response.content),
                                     code=response.status_code,
@@ -1446,19 +1464,21 @@ class GenerateImageInfer(ApiBaseModel):
                         files=unzip_content,
                         samples=samples,
                     )
+                except DataSerializationError:
+                    raise
                 except BadZipFile as e:
                     # Invalid ZIP file - indicate serialization error
                     logger.exception("The response content is not a valid ZIP file.")
                     raise DataSerializationError(
-                        message="Invalid ZIP file received from the API.",
+                        "Invalid ZIP file received from the API.",
                         request=request_data,
                         response={},
                         code=response.status_code,
                     ) from e
                 except Exception as e:
-                    logger.exception("Unexpected error while unpacking ZIP response.")
+                    logger.exception("Unexpected error while unpacking image response.")
                     raise DataSerializationError(
-                        message="An unexpected error occurred while processing ZIP data.",
+                        "An unexpected error occurred while processing image response data.",
                         request=request_data,
                         response={},
                         code=response.status_code,
