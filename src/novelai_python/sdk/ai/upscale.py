@@ -14,6 +14,7 @@ from pydantic import ConfigDict, PrivateAttr, model_validator
 
 from novelai_python._retry import retry_on_server_error
 from novelai_python.metrics import observe_retry
+from novelai_python.sdk.ai._cost import CostCalculator
 
 from ..._exceptions import DataSerializationError, SessionHttpError
 from ..._response.ai.upscale import UpscaleResp
@@ -64,6 +65,17 @@ class Upscale(ApiBaseModel):
     @property
     def base_url(self) -> str:
         return f"{self.endpoint.strip('/')}/ai/upscale"
+
+    def calculate_cost(self, is_opus: bool = False) -> int:
+        """
+        Anlas the web client shows for upscaling this image (see ``CostCalculator.calculate_tool``).
+        Returns ``-2`` when the image exceeds the 1 MP upscale limit.
+        :param is_opus: Whether the account has an active Opus subscription.
+        :return: The Anlas cost of the request.
+        """
+        if self.width is None or self.height is None:
+            raise ValueError("width and height are required to calculate upscale cost")
+        return CostCalculator.calculate_tool("upscale", self.width, self.height, account_tier=3 if is_opus else 1)
 
     @retry_on_server_error(on_retry=observe_retry)
     async def request(

@@ -569,3 +569,82 @@ async def test_image_sse_empty_event_type_and_bad_utf8():
             pytest.fail("Invalid UTF-8 SSE line should fail")
     assert err.value.request["model"] == Model.NAI_DIFFUSION_4_5_FULL.value
     resp_bad.aclose.assert_awaited_once()
+
+
+def test_vibe_mode_validation_across_model_generations():
+    raw_png = _png(64, 64)
+    raw_jpeg_b64 = base64.b64encode(b"\xff\xd8\xff\xe0jpeg").decode()
+    raw_webp_b64 = base64.b64encode(b"RIFF\x00\x00\x00\x00WEBP").decode()
+    encoded_vibe = base64.b64encode(b"\x00encoded-vibe-tensor").decode()
+
+    # V4 / V4.5 refuse raw images in reference_image_multiple and point to EncodeVibe.
+    for raw in (raw_png, raw_jpeg_b64, raw_webp_b64):
+        with pytest.raises(ValueError, match="EncodeVibe"):
+            GenerateImageInfer.build_generate(
+                "1girl",
+                model=Model.NAI_DIFFUSION_4_5_FULL,
+                reference_image_multiple=[raw],
+                reference_strength_multiple=[0.6],
+            )
+
+    # Encoded vibes on V4.5 work without reference_information_extracted_multiple.
+    v45 = GenerateImageInfer.build_generate(
+        "1girl",
+        model=Model.NAI_DIFFUSION_4_5_FULL,
+        reference_image_multiple=[encoded_vibe],
+        reference_strength_multiple=[0.6],
+    )
+    assert v45.parameters.reference_image_multiple == [encoded_vibe]
+    assert v45.parameters.reference_information_extracted_multiple is None
+
+    # V3 still accepts raw images when reference_information_extracted_multiple is provided,
+    # and refuses omitting it.
+    v3 = GenerateImageInfer.build_generate(
+        "1girl",
+        model=Model.NAI_DIFFUSION_3,
+        reference_image_multiple=[raw_png],
+        reference_strength_multiple=[0.6],
+        reference_information_extracted_multiple=[0.8],
+    )
+    assert v3.parameters.reference_image_multiple
+    with pytest.raises(ValueError, match="reference_information_extracted_multiple"):
+        GenerateImageInfer.build_generate(
+            "1girl",
+            model=Model.NAI_DIFFUSION_3,
+            reference_image_multiple=[raw_png],
+            reference_strength_multiple=[0.6],
+        )
+
+    # V5 drops vibes with a UserWarning instead of sending them.
+    with pytest.warns(UserWarning, match="does not support Vibe Transfer"):
+        v5 = GenerateImageInfer.build_generate(
+            "1girl",
+            model=Model.NAI_DIFFUSION_5_FULL,
+            reference_image_multiple=[encoded_vibe],
+            reference_strength_multiple=[0.6],
+        )
+    assert v5.parameters.reference_image_multiple is None
+
+
+def test_infill_resizes_mask_to_match_target_dimensions():
+    src = _png(512, 512, (20, 40, 60))
+    mask_img = Image.new("L", (512, 512), 0)
+    mask_img.paste(255, (128, 128, 384, 384))
+    buf = io.BytesIO()
+    mask_img.save(buf, "PNG")
+    mask = buf.getvalue()
+
+    gen = GenerateImageInfer.build_infill(
+        "1girl",
+        model=Model.NAI_DIFFUSION_4_5_CURATED_INPAINTING,
+        image=src,
+        mask=mask,
+        width=832,
+        height=1216,
+    )
+    resized_img = Image.open(io.BytesIO(base64.b64decode(gen.parameters.image)))
+    resized_mask = Image.open(io.BytesIO(base64.b64decode(gen.parameters.mask)))
+    assert resized_img.size == (832, 1216)
+    assert resized_mask.size == (832, 1216)
+    # Nearest-neighbor resize keeps the mask strictly binary (0 or 255).
+    assert set(resized_mask.tobytes()) == {0, 255}

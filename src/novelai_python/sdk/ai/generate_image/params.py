@@ -240,6 +240,7 @@ class Params(BaseModel):
                 )
             if isinstance(self.mask, bytes):
                 self.mask = base64.b64encode(self.mask).decode("utf-8")
+            self.mask = self.resize_mask(self.mask, self.width, self.height)
 
         # == Image ==
         if self.image is not None:
@@ -272,27 +273,25 @@ class Params(BaseModel):
                 else:
                     raise ValueError("Invalid `reference_image` format, must be base64 encoded directly.")
             self.reference_image_multiple = new_images
-        # 如果都不是 None 时，比较他们的长度
         strengths = self.reference_strength_multiple
         images = self.reference_image_multiple
         informations = self.reference_information_extracted_multiple
-        if strengths and images and informations:
-            # a != b != c only means a != b and b != c: compare all three lengths
-            if len({len(strengths), len(images), len(informations)}) > 1:
+        has_images = bool(images)
+        has_strengths = bool(strengths)
+        has_informations = bool(informations)
+        if has_images != has_strengths:
+            raise ValueError("reference_image_multiple and reference_strength_multiple must be present together")
+        if has_informations and not has_images:
+            raise ValueError("reference_information_extracted_multiple requires reference_image_multiple")
+        if images and strengths:
+            if len(images) != len(strengths) or (informations and len(informations) != len(images)):
                 raise ValueError(
-                    f"All three reference_* must be of equal length, "
-                    f"strength:{len(strengths)}, image:{len(images)}, information:{len(informations)}"
+                    f"All reference_* lists must be of equal length, "
+                    f"strength:{len(strengths)}, image:{len(images)}, "
+                    f"information:{len(informations) if informations else 0}"
                 )
             if len(images) > 16:
                 raise ValueError("The maximum number of reference images is 16")
-        # 如果有一个存在，其他都必须存在
-        ref_items = [
-            self.reference_strength_multiple,
-            self.reference_image_multiple,
-            self.reference_information_extracted_multiple,
-        ]
-        if any(ref_items) and not all(ref_items):
-            raise ValueError("All fields must be present together or none should be present")
         return self
 
     @field_validator("reference_strength_multiple")
@@ -318,6 +317,22 @@ class Params(BaseModel):
             if not is_multiple_of_01(i):
                 raise ValueError("Invalid reference_information_extracted_multiple item, must be multiple of 0.01.")
         return v
+
+    @staticmethod
+    def resize_mask(mask: str | bytes, width: int, height: int) -> str:
+        """
+        Resize an inpainting mask to ``(width, height)`` with nearest-neighbor sampling so
+        binary edges stay sharp. Returns unchanged base64 when the size already matches.
+        """
+        raw = base64.b64decode(mask) if isinstance(mask, str) else mask
+        with Image.open(BytesIO(raw)) as open_mask:
+            if open_mask.size == (width, height):
+                logger.debug("Mask size is same, return directly.")
+                return base64.b64encode(raw).decode("utf-8")
+            resized = open_mask.resize((width, height), Image.Resampling.NEAREST)
+            buffered = BytesIO()
+            resized.save(buffered, format="PNG")
+            return base64.b64encode(buffered.getvalue()).decode("utf-8")
 
     @staticmethod
     def resize_image(image: str | bytes, width: int, height: int):
