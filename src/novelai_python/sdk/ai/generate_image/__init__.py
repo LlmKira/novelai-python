@@ -68,7 +68,7 @@ from ....utils import try_jsonfy
 from ....utils.daily_limit import DailyImageLimiter, get_default_limiter
 from ....utils.pacing import RequestPacer, paced
 from ...schema import ApiBaseModel, close_stream, observed_session
-from .auto_text import apply_auto_text
+from .auto_text import USER_TEXT_RE, apply_auto_text
 from .auto_text import strip_auto_text as strip_auto_text  # re-export
 from .params import Params, get_default_params
 from .schema import (
@@ -205,15 +205,29 @@ def split_image_parts(request_data: dict) -> list[tuple[str, bytes]]:
     return [(name, base64.b64decode(b64)) for b64, name in names.items()]
 
 
+def _is_raw_image_b64(value: str) -> bool:
+    """True when ``value`` is base64-encoded PNG, WebP or JPEG image bytes rather than an encoded vibe."""
+    try:
+        # 16 base64 chars decode to 12 bytes, enough to sniff PNG (8 B), WebP (12 B) and JPEG (3 B).
+        prefix = base64.b64decode(value[:16])
+    except Exception:
+        return False
+    return _sniff_image_extension(prefix) is not None
+
+
 def _has_quality(prompt: str, quality_tags: str, suffix: str) -> bool:
     """True when the base prompt already holds the quality tags this model adds."""
     if not (quality_tags or suffix):
         return False
-    base = re.split(r" Text:|, teXt:", prompt.split("|")[0])[0]
-    base = re.sub(r":[\d.]+$", "", base).rstrip(".")
+    first = prompt.split("|")[0]
+    match = USER_TEXT_RE.search(first)
+    base = first[: match.end() - 5] if match else first
+    base = re.sub(r":[\d.]+$", "", base.rstrip()).rstrip(",.、。 ")
     if quality_tags and base.startswith(quality_tags):
         return True
-    return bool(suffix) and base.endswith(suffix)
+    if not suffix:
+        return False
+    return base.endswith(suffix) or base == suffix.lstrip(", ")
 
 
 class GenerateImageInfer(ApiBaseModel):
@@ -336,14 +350,27 @@ class GenerateImageInfer(ApiBaseModel):
                 transparent = False  # already written by the user, only the quality tags are left to add
 
         def enhance_text_part(_part, _quality_tags, _suffix):
-            text_parts = _part.split(" Text:")
-            enhanced_text_parts = [
-                _quality_tags + text_part + _suffix + ("." if _suffix and len(text_parts) > 1 else "")
-                if index == 0
-                else text_part
-                for index, text_part in enumerate(text_parts)
-            ]
-            return " Text:".join(enhanced_text_parts)
+            match = USER_TEXT_RE.search(_part)
+            if match is None:
+                return _quality_tags + _part + _suffix
+            # Insert quality / transparent tags immediately before the Text: block so the
+            # rendered text block stays at the end of the prompt (as NovelAI requires).
+            text_start = match.end() - 5
+            head, tail = _part[:text_start], _part[text_start:]
+            core = head.rstrip()
+            ws = head[len(core) :]
+            if not core:
+                prefix = (_quality_tags + _suffix.lstrip(", ")).rstrip(", ")
+                return f"{prefix}. {tail}" if prefix else _part
+            if core[-1] in (",", ".", "、", "。"):
+                sep = core[-1]
+                body = core[:-1].rstrip()
+                if not body:
+                    prefix = (_quality_tags + _suffix.lstrip(", ")).rstrip(", ")
+                    return f"{prefix}{sep}{ws}{tail}" if prefix else _part
+                return f"{_quality_tags}{body}{_suffix}{sep}{ws}{tail}"
+            dot = "." if _suffix and "\n" not in ws else ""
+            return f"{_quality_tags}{core}{_suffix}{dot}{ws}{tail}"
 
         def enhance_simple_part(_part, _quality_tags, _suffix):
             match = re.search(r"(:[\d.]+$)", _part)
@@ -500,21 +527,30 @@ class GenerateImageInfer(ApiBaseModel):
                     character_prompts=self.parameters.characterPrompts,
                     legacy_uc=self.parameters.legacy_uc,
                 )
-        if not get_supported_params(self.model).vibetransfer:
+        caps = get_supported_params(self.model)
+        if not caps.vibetransfer:
             if self.parameters.reference_image_multiple:
-                logger.warning("Vibe transfer is not supported for this model.")
+                warn_left_out(
+                    f"{model_name(self.model)} does not support Vibe Transfer: the vibes are left out of the request."
+                )
             self.parameters.reference_image_multiple = None  # Auto exclude None values
             self.parameters.reference_information_extracted_multiple = None  # Auto exclude None values
             self.parameters.reference_strength_multiple = None  # Auto exclude None values
-
-        if get_supported_params(self.model).encodedVibes and any(
-            isinstance(ref, str) and ref.startswith("iVBORw0KGgo")
-            for ref in self.parameters.reference_image_multiple or []
-        ):
-            # the web client never sends raw images here for V4/V4.5: it calls /ai/encode-vibe first
-            logger.warning(
-                f"{self.model} takes encoded vibes: pass EncodeVibe(...).request(...).vibe_b64, not a PNG image."
-            )
+        elif self.parameters.reference_image_multiple:
+            if caps.encodedVibes:
+                if any(
+                    isinstance(ref, str) and _is_raw_image_b64(ref) for ref in self.parameters.reference_image_multiple
+                ):
+                    raise ValueError(
+                        f"{model_name(self.model)} takes encoded vibes, not raw images: "
+                        "encode the image first with EncodeVibe(image=..., model=...).request(session).vibe_b64."
+                    )
+                if not self.parameters.reference_information_extracted_multiple:
+                    self.parameters.reference_information_extracted_multiple = None
+            elif not self.parameters.reference_information_extracted_multiple:
+                raise ValueError(
+                    f"{model_name(self.model)} requires reference_information_extracted_multiple with Vibe Transfer."
+                )
 
         if not get_supported_params(self.model).controlnet:
             if self.parameters.controlnet_condition is not None:

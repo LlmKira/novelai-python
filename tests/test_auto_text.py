@@ -75,6 +75,34 @@ def test_auto_text_only_on_v5_and_can_be_turned_off():
     assert "auto_text" not in off._build_body(stream=False)[0]  # but never sent to NovelAI
 
 
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [
+        ("1girl, sign Text: hello", "1girl, sign" + Q + ". Text: hello"),
+        ("1girl, sign, text: hello", "1girl, sign" + Q + ", text: hello"),
+        ("1girl, sign, Text: hello", "1girl, sign" + Q + ", Text: hello"),
+        ("1girl, sign. Text: hello", "1girl, sign" + Q + ". Text: hello"),
+        ("1girl, sign\nText: hello", "1girl, sign" + Q + "\nText: hello"),
+        ("1girl, sign,Text: hello", "1girl, sign" + Q + ",Text: hello"),
+        ("Text: hello", Q.lstrip(", ") + ". Text: hello"),
+        ("1girl, 1.5::text::", "1girl, 1.5::text::" + Q),
+    ],
+)
+def test_manual_text_block_stays_after_quality_and_survives_round_trip(prompt, expected):
+    gen = GenerateImageInfer.build_generate(prompt, model=Model.NAI_DIFFUSION_5_FULL)
+    assert gen.input == expected
+    # Round-trip through JSON (as server.py does) must not append quality tags a second time.
+    reloaded = GenerateImageInfer.model_validate(gen.model_dump(mode="json"))
+    assert reloaded.input == expected
+
+
+def test_transparent_background_goes_before_manual_text_block():
+    gen = GenerateImageInfer.build_generate(
+        "1girl, sign, text: hello", model=Model.NAI_DIFFUSION_5_FULL, transparent_background=True
+    )
+    assert gen.input == "1girl, sign, transparent background" + Q + ", text: hello"
+
+
 # --- random prompt selector: exclusions and requirements (web client LR) ---
 
 
